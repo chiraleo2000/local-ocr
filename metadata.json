@@ -1,0 +1,6 @@
+{
+  "name": "Docling Layout OCR & Document Converter",
+  "description": "Visual document layout analysis, TableFormer table recovery, and structured DOCX/Markdown/JSON export pipeline with Modal deployment support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
