@@ -87,6 +87,13 @@ export interface DocumentMetadata {
   };
 }
 
+export interface PageImage {
+  page: number;
+  dataUrl: string;
+  width: number;
+  height: number;
+}
+
 export interface DoclingDocument {
   metadata: DocumentMetadata;
   summary: DocumentSummary;
@@ -96,6 +103,8 @@ export interface DoclingDocument {
   rawMarkdown: string;
   rawDoclingJson: Record<string, any>;
   previewImageUrl?: string;
+  /** One rendered image per page. Present for locally-OCR'd documents. */
+  pageImages?: PageImage[];
 }
 
 export type ActiveTab = 'visual' | 'tree' | 'tables' | 'export' | 'code' | 'benchmark';

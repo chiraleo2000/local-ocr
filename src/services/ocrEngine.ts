@@ -14,14 +14,16 @@ import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import type {
   DoclingDocument,
   DoclingElement,
+  DoclingTable,
   ElementType,
   BoundingBox,
 } from '../types';
+import { detectLayoutRegions, type WordBox, type DetectedRegion } from './layoutDetection';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 export interface OcrProgress {
-  stage: 'loading' | 'rendering' | 'recognizing' | 'assembling' | 'done';
+  stage: 'loading' | 'rendering' | 'recognizing' | 'detecting' | 'assembling' | 'done';
   message: string;
   page: number;
   totalPages: number;
@@ -29,6 +31,10 @@ export interface OcrProgress {
   pageProgress: number;
   /** 0..1 overall progress across all pages */
   overall: number;
+  /** Rendered page thumbnails (data URLs), populated as pages become available. */
+  thumbnails?: string[];
+  /** Running tally of detected regions, for a live, visual summary. */
+  found?: { tables: number; figures: number; words: number };
 }
 
 type ProgressCallback = (p: OcrProgress) => void;
@@ -37,6 +43,7 @@ interface RenderedPage {
   dataUrl: string;
   width: number;
   height: number;
+  imageData: ImageData;
 }
 
 // A single OCR line coming back from Tesseract, normalized to 0..1000 bbox.
@@ -72,6 +79,7 @@ async function renderPdfToImages(
       totalPages: total,
       pageProgress: 0,
       overall: ((i - 1) / total) * 0.3, // rendering is ~first 30% of work
+      thumbnails: pages.map((pg) => pg.dataUrl),
     });
 
     const page = await pdf.getPage(i);
@@ -87,18 +95,34 @@ async function renderPdfToImages(
       dataUrl: canvas.toDataURL('image/png'),
       width: canvas.width,
       height: canvas.height,
+      imageData: ctx.getImageData(0, 0, canvas.width, canvas.height),
     });
   }
 
   return pages;
 }
 
-/** Load an image file into a RenderedPage (data URL + intrinsic size). */
+/** Load an image file into a RenderedPage (data URL + intrinsic size + pixels). */
 function loadImageAsPage(dataUrl: string): Promise<RenderedPage> {
   return new Promise((resolve, reject) => {
     const img = new Image();
-    img.onload = () =>
-      resolve({ dataUrl, width: img.naturalWidth, height: img.naturalHeight });
+    img.onload = () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = img.naturalWidth;
+      canvas.height = img.naturalHeight;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        reject(new Error('Could not get 2D canvas context for image'));
+        return;
+      }
+      ctx.drawImage(img, 0, 0);
+      resolve({
+        dataUrl,
+        width: img.naturalWidth,
+        height: img.naturalHeight,
+        imageData: ctx.getImageData(0, 0, canvas.width, canvas.height),
+      });
+    };
     img.onerror = () => reject(new Error('Failed to load image for OCR'));
     img.src = dataUrl;
   });
@@ -137,8 +161,25 @@ function classifyLine(
 }
 
 function buildMarkdown(elements: DoclingElement[]): string {
+  // Preserve reading order roughly by page then vertical position.
+  const ordered = [...elements].sort((a, b) => {
+    if (a.page !== b.page) return a.page - b.page;
+    return a.bbox.ymin - b.bbox.ymin;
+  });
+
   const lines: string[] = [];
-  for (const el of elements) {
+  for (const el of ordered) {
+    switch (el.type) {
+      case 'table':
+        if (el.tableData?.markdown) {
+          lines.push(el.tableData.markdown, '');
+        }
+        continue;
+      case 'image':
+        lines.push(`> ${el.label === 'diagram' ? 'Diagram / chart' : 'Image / figure'} detected`, '');
+        continue;
+    }
+
     const text = (el.text || '').trim();
     if (!text) continue;
     switch (el.type) {
@@ -199,22 +240,30 @@ export async function parseDocumentLocally(
   await worker.setParameters({ tessedit_pageseg_mode: PSM.AUTO });
 
   const allLines: OcrLine[] = [];
+  const detectedRegions: DetectedRegion[] = [];
   try {
     for (let p = 0; p < pages.length; p++) {
       const pageNum = p + 1;
-      const { dataUrl, width, height } = pages[p];
+      const { dataUrl, width, height, imageData } = pages[p];
 
       onProgress({
         stage: 'recognizing',
-        message: `Reading text on page ${pageNum} of ${pages.length}`,
+        message: `Reading page ${pageNum} of ${pages.length}`,
         page: pageNum,
         totalPages: pages.length,
         pageProgress: 0,
-        overall: 0.3 + (p / pages.length) * 0.6,
+        overall: 0.3 + (p / pages.length) * 0.5,
+        thumbnails: pages.map((pg) => pg.dataUrl),
+        found: {
+          words: allLines.reduce((s, l) => s + l.text.split(/\s+/).filter(Boolean).length, 0),
+          tables: detectedRegions.filter((r) => r.kind === 'table').length,
+          figures: detectedRegions.filter((r) => r.kind !== 'table').length,
+        },
       });
 
       const { data } = await worker.recognize(dataUrl);
       const tLines = (data as any).lines || [];
+      const tWords = (data as any).words || [];
 
       for (const ln of tLines) {
         const text = (ln.text || '').replace(/\n/g, ' ').trim();
@@ -232,6 +281,49 @@ export async function parseDocumentLocally(
             ymax: clamp1000((b.y1 / height) * 1000),
           },
         });
+      }
+
+      // Collect word boxes (pixel space) for table + figure detection.
+      const wordBoxes: WordBox[] = [];
+      for (const w of tWords) {
+        const wt = (w.text || '').trim();
+        const b = w.bbox;
+        if (!wt || !b) continue;
+        wordBoxes.push({
+          text: wt,
+          x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1,
+          confidence: typeof w.confidence === 'number' ? w.confidence / 100 : 0.7,
+        });
+      }
+
+      // Detect figures / diagrams / tables on this page.
+      onProgress({
+        stage: 'detecting',
+        message: `Detecting tables & figures on page ${pageNum}`,
+        page: pageNum,
+        totalPages: pages.length,
+        pageProgress: 0.5,
+        overall: 0.3 + ((p + 0.5) / pages.length) * 0.5,
+        thumbnails: pages.map((pg) => pg.dataUrl),
+        found: {
+          words: allLines.reduce((s, l) => s + l.text.split(/\s+/).filter(Boolean).length, 0),
+          tables: detectedRegions.filter((r) => r.kind === 'table').length,
+          figures: detectedRegions.filter((r) => r.kind !== 'table').length,
+        },
+      });
+
+      try {
+        const regions = detectLayoutRegions({
+          imageData,
+          words: wordBoxes,
+          pageW: width,
+          pageH: height,
+          pageIndex: pageNum,
+        });
+        detectedRegions.push(...regions);
+      } catch (e) {
+        // Detection is best-effort; never let it break OCR.
+        console.warn(`Layout detection skipped on page ${pageNum}:`, e);
       }
     }
   } finally {
@@ -253,25 +345,69 @@ export async function parseDocumentLocally(
     ? heights[Math.floor(heights.length / 2)]
     : 12;
 
-  const elements: DoclingElement[] = allLines.map((ln, idx) => {
-    const cls = classifyLine(ln, medianHeight);
-    return {
-      id: `el-${idx + 1}`,
-      type: cls.type,
-      level: cls.level,
-      label: cls.label,
-      text: ln.text,
-      bbox: ln.bbox,
-      page: ln.page,
-      confidence: parseFloat(ln.confidence.toFixed(2)),
-    };
+  // Text lines that fall inside a detected table are folded into the table,
+  // so we drop them from the standalone element list to avoid duplication.
+  const tableRegions = detectedRegions.filter((r) => r.kind === 'table');
+  const lineInsideTable = (ln: OcrLine) =>
+    tableRegions.some(
+      (t) =>
+        t.bbox.xmin - 5 <= ln.bbox.xmin &&
+        t.bbox.xmax + 5 >= ln.bbox.xmax &&
+        t.bbox.ymin - 5 <= ln.bbox.ymin &&
+        t.bbox.ymax + 5 >= ln.bbox.ymax,
+    );
+
+  const elements: DoclingElement[] = allLines
+    .filter((ln) => !lineInsideTable(ln))
+    .map((ln, idx) => {
+      const cls = classifyLine(ln, medianHeight);
+      return {
+        id: `el-${idx + 1}`,
+        type: cls.type,
+        level: cls.level,
+        label: cls.label,
+        text: ln.text,
+        bbox: ln.bbox,
+        page: ln.page,
+        confidence: parseFloat(ln.confidence.toFixed(2)),
+      };
+    });
+
+  // Append detected regions (tables, figures, diagrams) as elements so they
+  // show up in the visual viewer and structure tree.
+  const tables: DoclingTable[] = [];
+  detectedRegions.forEach((r, i) => {
+    if (r.kind === 'table' && r.table) {
+      tables.push(r.table);
+      elements.push({
+        id: `tbl-el-${i + 1}`,
+        type: 'table',
+        label: 'table_grid',
+        text: r.table.title,
+        bbox: r.bbox,
+        page: r.table.page,
+        confidence: parseFloat(r.confidence.toFixed(2)),
+        tableData: r.table,
+      });
+    } else {
+      const isDiagram = r.kind === 'diagram';
+      elements.push({
+        id: `fig-el-${i + 1}`,
+        type: 'image',
+        label: isDiagram ? 'diagram' : 'figure',
+        text: isDiagram ? 'Diagram / chart' : 'Image / figure',
+        bbox: r.bbox,
+        page: r.page,
+        confidence: parseFloat(r.confidence.toFixed(2)),
+      });
+    }
   });
 
   // 4) Summary stats.
   let totalWords = 0;
   let totalChars = 0;
   for (const el of elements) {
-    if (el.text) {
+    if (el.text && (el.type !== 'image' && el.type !== 'table')) {
       totalWords += el.text.split(/\s+/).filter(Boolean).length;
       totalChars += el.text.length;
     }
@@ -309,13 +445,13 @@ export async function parseDocumentLocally(
       totalCharacters: totalChars,
       totalHeadings: elements.filter((e) => e.type === 'heading' || e.type === 'title').length,
       totalParagraphs: elements.filter((e) => e.type === 'paragraph').length,
-      totalTables: 0,
+      totalTables: tables.length,
       totalKeyValues: elements.filter((e) => e.type === 'key_value').length,
-      totalImages: 0,
+      totalImages: elements.filter((e) => e.type === 'image').length,
       readingTimeMinutes: Math.max(0.1, parseFloat((totalWords / 200).toFixed(1))),
     },
     elements,
-    tables: [],
+    tables,
     keyValues: elements
       .filter((e) => e.type === 'key_value')
       .map((e) => {
@@ -324,12 +460,20 @@ export async function parseDocumentLocally(
       }),
     rawMarkdown,
     rawDoclingJson: {
-      engine: 'tesseract.js',
+      engine: 'tesseract.js + heuristic layout detection',
       pages: pages.length,
       averageConfidence: parseFloat(avgConfidence.toFixed(3)),
       elementCount: elements.length,
+      tablesDetected: tables.length,
+      figuresDetected: elements.filter((e) => e.type === 'image').length,
     },
     previewImageUrl: pages[0].dataUrl,
+    pageImages: pages.map((pg, i) => ({
+      page: i + 1,
+      dataUrl: pg.dataUrl,
+      width: pg.width,
+      height: pg.height,
+    })),
   };
 
   return doc;
