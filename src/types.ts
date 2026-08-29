@@ -61,6 +61,8 @@ export interface DoclingElement {
   confidence: number;
   tableData?: DoclingTable;
   keyValue?: KeyValuePair;
+  /** For image/figure elements: cropped picture of the region (data URL). */
+  imageDataUrl?: string;
 }
 
 export interface DocumentSummary {

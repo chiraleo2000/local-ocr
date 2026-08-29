@@ -27,6 +27,57 @@ export interface DetectedRegion {
   confidence: number;
   page: number;
   table?: DoclingTable;
+  /** Cropped image of the figure/diagram region (data URL). */
+  cropDataUrl?: string;
+}
+
+/** Merge figure regions whose boxes overlap or sit very close together, so a
+ *  single picture is not split into many fragments. */
+function mergeNearbyRegions(regions: DetectedRegion[], gap = 20): DetectedRegion[] {
+  const merged: DetectedRegion[] = [];
+  const near = (a: BoundingBox, b: BoundingBox) =>
+    !(a.xmax + gap < b.xmin || b.xmax + gap < a.xmin || a.ymax + gap < b.ymin || b.ymax + gap < a.ymin);
+
+  for (const r of regions) {
+    const hit = merged.find((m) => m.page === r.page && near(m.bbox, r.bbox));
+    if (hit) {
+      hit.bbox = {
+        xmin: Math.min(hit.bbox.xmin, r.bbox.xmin),
+        ymin: Math.min(hit.bbox.ymin, r.bbox.ymin),
+        xmax: Math.max(hit.bbox.xmax, r.bbox.xmax),
+        ymax: Math.max(hit.bbox.ymax, r.bbox.ymax),
+      };
+      hit.confidence = Math.max(hit.confidence, r.confidence);
+      // If either fragment looks like a photo, treat the whole as a figure.
+      if (r.kind === 'figure') hit.kind = 'figure';
+    } else {
+      merged.push({ ...r });
+    }
+  }
+  return merged;
+}
+
+/** Crop a normalized region out of the page canvas into a PNG data URL. */
+function cropRegion(imageData: ImageData, bbox: BoundingBox): string | undefined {
+  try {
+    const x0 = Math.round((bbox.xmin / 1000) * imageData.width);
+    const y0 = Math.round((bbox.ymin / 1000) * imageData.height);
+    const w = Math.max(1, Math.round(((bbox.xmax - bbox.xmin) / 1000) * imageData.width));
+    const h = Math.max(1, Math.round(((bbox.ymax - bbox.ymin) / 1000) * imageData.height));
+
+    const src = document.createElement('canvas');
+    src.width = imageData.width;
+    src.height = imageData.height;
+    src.getContext('2d')!.putImageData(imageData, 0, 0);
+
+    const out = document.createElement('canvas');
+    out.width = w;
+    out.height = h;
+    out.getContext('2d')!.drawImage(src, x0, y0, w, h, 0, 0, w, h);
+    return out.toDataURL('image/png');
+  } catch {
+    return undefined;
+  }
 }
 
 function toNorm(px: number, total: number): number {
@@ -323,12 +374,20 @@ export function detectLayoutRegions(params: {
   const { imageData, words, pageW, pageH, pageIndex } = params;
 
   const tables = detectTables(words, pageW, pageH, pageIndex);
-  const figures = detectFigureRegions(imageData, words, pageW, pageH, pageIndex);
+  const rawFigures = detectFigureRegions(imageData, words, pageW, pageH, pageIndex);
+
+  // Merge fragmented figure pieces into whole figures.
+  const figures = mergeNearbyRegions(rawFigures);
 
   // Drop figures that substantially overlap a detected table.
   const figuresFiltered = figures.filter(
     (f) => !tables.some((t) => boxesOverlap(f.bbox, t.bbox)),
   );
+
+  // Crop the actual pixels for each figure so we can show/embed the real image.
+  for (const f of figuresFiltered) {
+    f.cropDataUrl = cropRegion(imageData, f.bbox);
+  }
 
   return [...tables, ...figuresFiltered];
 }

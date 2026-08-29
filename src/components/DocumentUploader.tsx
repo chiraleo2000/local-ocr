@@ -34,7 +34,17 @@ export const DocumentUploader: React.FC<DocumentUploaderProps> = ({
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [localProgress, setLocalProgress] = useState<OcrProgress | null>(null);
+  const [language, setLanguage] = useState<string>('tha+eng');
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const LANGUAGES: { value: string; label: string }[] = [
+    { value: 'tha+eng', label: 'Thai + English' },
+    { value: 'tha', label: 'Thai (ไทย)' },
+    { value: 'eng', label: 'English' },
+    { value: 'eng+tha+chi_sim', label: 'Thai + English + Chinese' },
+    { value: 'jpn+eng', label: 'Japanese + English' },
+    { value: 'kor+eng', label: 'Korean + English' },
+  ];
 
   const handleDrag = (e: React.DragEvent) => {
     e.preventDefault();
@@ -71,10 +81,14 @@ export const DocumentUploader: React.FC<DocumentUploaderProps> = ({
 
       setBusy(true);
       try {
-        const doc = await parseDocumentLocally(file, (p) => {
-          setLocalProgress(p);
-          onProgress?.(p);
-        });
+        const doc = await parseDocumentLocally(
+          file,
+          (p) => {
+            setLocalProgress(p);
+            onProgress?.(p);
+          },
+          { languages: language },
+        );
         onDocumentParsed(doc);
         onClose?.();
       } catch (err: any) {
@@ -86,7 +100,7 @@ export const DocumentUploader: React.FC<DocumentUploaderProps> = ({
         onProgress?.(null);
       }
     },
-    [onDocumentParsed, onProgress, onClose],
+    [onDocumentParsed, onProgress, onClose, language],
   );
 
   const pct = localProgress ? Math.round(localProgress.overall * 100) : 0;
@@ -106,6 +120,31 @@ export const DocumentUploader: React.FC<DocumentUploaderProps> = ({
           Drop a PDF or image below. Text is extracted right in your browser with open-source OCR.
         </p>
       </div>
+
+      {/* Language selector */}
+      <div className="flex items-center justify-center gap-2 mb-4">
+        <label htmlFor="ocr-language" className="text-xs font-semibold text-slate-600">
+          Document language
+        </label>
+        <select
+          id="ocr-language"
+          value={language}
+          onChange={(e) => setLanguage(e.target.value)}
+          disabled={busy}
+          className="text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg px-3 py-1.5 shadow-xs focus:outline-none focus:ring-2 focus:ring-blue-500/40 disabled:opacity-50"
+        >
+          {LANGUAGES.map((l) => (
+            <option key={l.value} value={l.value}>
+              {l.label}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      <p className="text-center text-[11px] text-slate-400 mb-4 max-w-md mx-auto">
+        Text extraction (incl. Thai) is reliable. Table &amp; figure detection is best-effort and works
+        best on clean, high-resolution scans.
+      </p>
 
       {/* Drop zone — the single, obvious primary action */}
       <button

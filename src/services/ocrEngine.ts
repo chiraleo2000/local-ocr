@@ -203,12 +203,19 @@ function buildMarkdown(elements: DoclingElement[]): string {
   return lines.join('\n').trim();
 }
 
+export interface OcrOptions {
+  /** Tesseract language string, e.g. 'tha+eng', 'eng', 'tha'. Defaults to 'tha+eng'. */
+  languages?: string;
+}
+
 /** Run the full local OCR pipeline on a file and return a DoclingDocument. */
 export async function parseDocumentLocally(
   file: File,
   onProgress: ProgressCallback = () => {},
+  options: OcrOptions = {},
 ): Promise<DoclingDocument> {
   const startTime = Date.now();
+  const languages = options.languages || 'tha+eng';
   const isPdf =
     file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
 
@@ -235,8 +242,17 @@ export async function parseDocumentLocally(
     throw new Error('No pages could be rendered from this document.');
   }
 
-  // 2) OCR each page with Tesseract.
-  const worker = await createWorker('eng');
+  // 2) OCR each page with Tesseract using the requested language(s).
+  onProgress({
+    stage: 'loading',
+    message: `Loading OCR models (${languages})`,
+    page: 0,
+    totalPages: pages.length,
+    pageProgress: 0,
+    overall: 0.28,
+  });
+  const worker = await createWorker(languages.split('+'));
+  // PSM.AUTO handles mixed text + layout well across scripts.
   await worker.setParameters({ tessedit_pageseg_mode: PSM.AUTO });
 
   const allLines: OcrLine[] = [];
@@ -399,6 +415,7 @@ export async function parseDocumentLocally(
         bbox: r.bbox,
         page: r.page,
         confidence: parseFloat(r.confidence.toFixed(2)),
+        imageDataUrl: r.cropDataUrl,
       });
     }
   });
@@ -437,7 +454,7 @@ export async function parseDocumentLocally(
       fileType: file.type || (isPdf ? 'application/pdf' : 'image'),
       pageCount: pages.length,
       processingTimeMs: duration,
-      model: 'Tesseract OCR (local, open-source)',
+      model: `Tesseract OCR (${languages}, local)`,
       imageDimensions: { width: pages[0].width, height: pages[0].height },
     },
     summary: {

@@ -13,7 +13,8 @@ import {
   Packer,
   Header,
   Footer,
-  PageNumber
+  PageNumber,
+  ImageRun
 } from 'docx';
 import type { DoclingDocument, DoclingTable } from '../types';
 
@@ -79,6 +80,43 @@ export async function generateDocxBlob(docData: DoclingDocument): Promise<Blob> 
           new Paragraph({
             text: '',
             spacing: { before: 120, after: 120 }
+          })
+        );
+      }
+    } else if (item.type === 'image' && item.imageDataUrl) {
+      const bytes = dataUrlToUint8(item.imageDataUrl);
+      if (bytes) {
+        // Scale to a sensible width (max ~500px) preserving aspect ratio from bbox.
+        const bw = Math.max(1, item.bbox.xmax - item.bbox.xmin);
+        const bh = Math.max(1, item.bbox.ymax - item.bbox.ymin);
+        const aspect = bh / bw;
+        const width = 500;
+        const height = Math.round(width * aspect);
+        children.push(
+          new Paragraph({
+            alignment: AlignmentType.CENTER,
+            spacing: { before: 120, after: 60 },
+            children: [
+              new ImageRun({
+                data: bytes,
+                transformation: { width, height },
+                type: 'png',
+              } as any),
+            ],
+          })
+        );
+        children.push(
+          new Paragraph({
+            alignment: AlignmentType.CENTER,
+            spacing: { after: 120 },
+            children: [
+              new TextRun({
+                text: item.label === 'diagram' ? 'Diagram / chart' : 'Figure',
+                italics: true,
+                size: 16,
+                color: '94A3B8',
+              }),
+            ],
           })
         );
       }
@@ -332,6 +370,21 @@ function buildDocxTable(tableData: DoclingTable): Table | null {
       type: WidthType.PERCENTAGE
     }
   });
+}
+
+/** Decode a data URL (data:image/png;base64,....) into raw bytes. */
+function dataUrlToUint8(dataUrl: string): Uint8Array | null {
+  try {
+    const comma = dataUrl.indexOf(',');
+    if (comma === -1) return null;
+    const base64 = dataUrl.slice(comma + 1);
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  } catch {
+    return null;
+  }
 }
 
 /**
